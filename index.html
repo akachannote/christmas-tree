@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Christmas Tree</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    overflow: hidden;
+  }
+  #stage {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    background: #000000;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  @media print {
+    html, body, #stage { background: #000000; }
+  }
+</style>
+</head>
+<body>
+<h1 class="sr-only">Christmas Tree</h1>
+<canvas id="stage"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  /* ---------- 世界参数（与原 pygame 版本一致） ---------- */
+  var TAU = Math.PI * 2;
+  var CAM_DIST = 13.0;
+  var CAM_HEIGHT = 6.0;
+  var PITCH = -0.25;
+  var TREE_HEIGHT = 12.0;
+
+  var BASE_W = 1600, BASE_H = 900;
+  var BASE_POINTS = 56200;      /* 50000 树 + 4000 地面 + 1200 星点 + 1000 爱心 */
+  var SNOW_COUNT = 10;
+
+  var MAX_PIXELS = 2200000;     /* 内部渲染像素上限，保证帧率 */
+
+  var canvas = document.getElementById('stage');
+  var ctx = canvas.getContext('2d', { alpha: false });
+
+  var W = 0, H = 0;
+  var imgData = null, buf = null, bgTemplate = null;
+  var focal = 1;
+
+  /* 点云：扁平数组存储，6 个 float 一组 */
+  var N = 0;
+  var PX, PY, PZ, PR, PG, PB;
+
+  var flakes = [];
+  var flakeSprite = null;
+
+  var angle = 0;
+  var lastTime = 0;
+
+  /* ---------- 工具 ---------- */
+  function ri(a, b) { return a + Math.floor(Math.random() * (b - a + 1)); }
+
+  function gauss(mu, sigma) {
+    var u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return mu + sigma * Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  /* ---------- 场景生成 ---------- */
+  function buildScene(density) {
+    var TREE_POINTS = Math.round(50000 * density);
+    var GROUND_POINTS = Math.round(4000 * density);
+    var STAR_POINTS = Math.round(1200 * density);
+    var HEART_POINTS = Math.round(1000 * density);
+    var total = TREE_POINTS + GROUND_POINTS + STAR_POINTS + HEART_POINTS;
+
+    var px = new Float32Array(total);
+    var py = new Float32Array(total);
+    var pz = new Float32Array(total);
+    var pr = new Uint8Array(total);
+    var pg = new Uint8Array(total);
+    var pb = new Uint8Array(total);
+    var k = 0;
+
+    function push(x, y, z, r, g, b) {
+      px[k] = x; py[k] = y; pz[k] = z;
+      pr[k] = r > 255 ? 255 : r;
+      pg[k] = g > 255 ? 255 : g;
+      pb[k] = b > 255 ? 255 : b;
+      k++;
+    }
+
+    /* 1. 树体：70% 螺旋灯带 + 30% 蓬松填充 */
+    var loops = 9;
+    var spiralN = Math.floor(TREE_POINTS * 0.7);
+
+    for (var i = 0; i < spiralN; i++) {
+      var u = Math.random();
+      var h = Math.pow(u, 1.6);
+      var y = TREE_HEIGHT * h + 0.2;
+
+      var baseR = Math.pow(1 - h, 1.1) * 3.2;
+      var bw = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+      baseR *= (1 + 0.65 * bw);
+
+      var t = u * loops * TAU;
+      var ang = t + (Math.random() * 0.44 - 0.22);
+      var r = baseR * (0.85 + Math.random() * 0.23);
+
+      var x = Math.cos(ang) * r;
+      var z = Math.sin(ang) * r;
+
+      var midBoost = Math.max(0.15, 1 - Math.abs(h - 0.55) * 1.5);
+      var baseG = 155 + Math.floor(90 * midBoost);
+      var baseB = 185 + Math.floor(70 * midBoost);
+
+      var cr = 255;
+      var cg = Math.min(255, baseG + ri(-15, 20));
+      var cb = Math.min(255, baseB + ri(-15, 35));
+
+      if (Math.random() < 0.08) {
+        cr = 255;
+        cg = 255 - ri(0, 35);
+        cb = Math.min(255, 230 + ri(0, 25));
+      }
+      push(x, y, z, cr, cg, cb);
+    }
+
+    var fillN = TREE_POINTS - spiralN;
+    for (var j = 0; j < fillN; j++) {
+      var h2 = Math.pow(Math.random(), 1.9);
+      var y2 = TREE_HEIGHT * h2 + 0.2 + (Math.random() * 0.16 - 0.08);
+
+      var baseR2 = Math.pow(1 - h2, 1.1) * 4.3;
+      var bw2 = Math.max(0, Math.sin((h2 * 5.8 + 0.15) * TAU));
+      baseR2 *= (1 + 0.65 * bw2);
+
+      var r2 = baseR2 * Math.sqrt(Math.random());
+      var ang2 = Math.random() * TAU;
+
+      var x2 = Math.cos(ang2) * r2 + (Math.random() * 0.16 - 0.08);
+      var z2 = Math.sin(ang2) * r2 + (Math.random() * 0.16 - 0.08);
+
+      push(x2, y2, z2, 255, ri(165, 225), ri(190, 250));
+    }
+
+    /* 2. 地面光环（法阵盘子） */
+    var rings = [4.6, 6.0, 7.4, 8.8, 10.2, 11.4];
+    for (var a = 0; a < GROUND_POINTS; a++) {
+      var ring = rings[Math.floor(Math.random() * rings.length)];
+      var gr = gauss(ring, 0.3);
+      var th = Math.random() * TAU;
+      var gx = Math.cos(th) * gr;
+      var gz = Math.sin(th) * gr;
+      var gc = Math.random() < 0.15 ? ri(235, 255) : ri(190, 235);
+      push(gx, -0.25, gz, gc, gc, 255);
+    }
+
+    /* 3. 空中 3D 小亮点 */
+    for (var s = 0; s < STAR_POINTS; s++) {
+      var sx = Math.random() * 36 - 18;
+      var sz = Math.random() * 36 - 18;
+      var sy = Math.random() * 15 + 3;
+      var sb = ri(215, 255);
+      push(sx, sy, sz, sb, sb, 255);
+    }
+
+    /* 4. 树顶 3D 爱心：(x^2+y^2-1)^3 - x^2*y^3 <= 0 */
+    var hScale = 0.9;
+    var topY = TREE_HEIGHT + 0.05;
+    var made = 0;
+    var guard = 0;
+    while (made < HEART_POINTS && guard < HEART_POINTS * 40) {
+      guard++;
+      var hx = Math.random() * 2.6 - 1.3;
+      var hy = Math.random() * 2.8 - 1.4;
+      var fv = Math.pow(hx * hx + hy * hy - 1, 3) - hx * hx * hy * hy * hy;
+      if (fv > 0) continue;
+
+      var wx = hx * hScale * 0.8;
+      var wy = topY + (hy + 1) * hScale * 0.5;
+      var wz = Math.random() * 0.36 - 0.18;
+
+      var dist = Math.sqrt(hx * hx + hy * hy);
+      var factor = Math.max(0.35, 1.15 - 0.5 * dist);
+      var hg = clamp(Math.floor(130 * factor + 80), 120, 255);
+      var hb = clamp(Math.floor(190 * factor + 70), 120, 255);
+      push(wx, wy, wz, 255, hg, hb);
+      made++;
+    }
+
+    N = k;
+    PX = px.subarray(0, N);
+    PY = py.subarray(0, N);
+    PZ = pz.subarray(0, N);
+    PR = pr.subarray(0, N);
+    PG = pg.subarray(0, N);
+    PB = pb.subarray(0, N);
+  }
+
+  /* ---------- 前景雪花精灵 ---------- */
+  function buildFlakeSprite() {
+    var size = 64;
+    var c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    var g = c.getContext('2d');
+    var half = size / 2;
+    var grd = g.createRadialGradient(half, half, 0, half, half, half);
+    grd.addColorStop(0.00, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.12, 'rgba(255,255,255,0.88)');
+    grd.addColorStop(0.30, 'rgba(240,247,255,0.42)');
+    grd.addColorStop(0.58, 'rgba(214,232,255,0.13)');
+    grd.addColorStop(1.00, 'rgba(200,222,255,0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, size, size);
+    flakeSprite = c;
+  }
+
+  function spawnFlake(f, initial) {
+    f.x = Math.random() * W;
+    f.y = initial ? Math.random() * H : (Math.random() * 70 + 10) * -1;
+    f.r = (10 + Math.random() * 6) * (H / BASE_H) * 1.15;
+    f.v = (30 + Math.random() * 15) * (H / BASE_H) * 1.6;
+    var travel = H + 80 - f.y;
+    f.maxLife = travel / f.v;
+    f.life = f.maxLife;
+  }
+
+  function resetFlakes() {
+    flakes.length = 0;
+    for (var i = 0; i < SNOW_COUNT; i++) {
+      var f = {};
+      spawnFlake(f, true);
+      flakes.push(f);
+    }
+  }
+
+  /* ---------- 尺寸与缓冲 ---------- */
+  function resize() {
+    var cssW = Math.max(1, window.innerWidth);
+    var cssH = Math.max(1, window.innerHeight);
+    var dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+
+    var w = Math.round(cssW * dpr);
+    var h = Math.round(cssH * dpr);
+
+    if (w * h > MAX_PIXELS) {
+      var k = Math.sqrt(MAX_PIXELS / (w * h));
+      w = Math.max(1, Math.round(w * k));
+      h = Math.max(1, Math.round(h * k));
+    }
+
+    W = w;
+    H = h;
+    canvas.width = W;
+    canvas.height = H;
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+
+    /* 焦距：兼顾竖屏，避免树被左右裁切 */
+    focal = Math.min(H * 0.70, W * 0.44);
+
+    imgData = ctx.createImageData(W, H);
+    buf = imgData.data;
+
+    bgTemplate = new Uint8ClampedArray(W * H * 4);
+    for (var i = 3; i < bgTemplate.length; i += 4) bgTemplate[i] = 255;
+
+    var density = clamp((W * H) / (BASE_W * BASE_H), 0.32, 1.25);
+    buildScene(density);
+
+    resetFlakes();
+  }
+
+  /* ---------- 渲染 ---------- */
+  var K1 = [[0, 0, 1]];
+  var K2 = [
+    [0, 0, 1],
+    [-1, 0, 0.46], [1, 0, 0.46], [0, -1, 0.46], [0, 1, 0.46],
+    [-1, -1, 0.19], [1, -1, 0.19], [-1, 1, 0.19], [1, 1, 0.19]
+  ];
+  var K3 = [
+    [0, 0, 1],
+    [-1, 0, 0.62], [1, 0, 0.62], [0, -1, 0.62], [0, 1, 0.62],
+    [-1, -1, 0.34], [1, -1, 0.34], [-1, 1, 0.34], [1, 1, 0.34],
+    [-2, 0, 0.2], [2, 0, 0.2], [0, -2, 0.2], [0, 2, 0.2],
+    [-2, -1, 0.12], [2, -1, 0.12], [-2, 1, 0.12], [2, 1, 0.12],
+    [-1, -2, 0.12], [1, -2, 0.12], [-1, 2, 0.12], [1, 2, 0.12],
+    [-2, -2, 0.07], [2, -2, 0.07], [-2, 2, 0.07], [2, 2, 0.07]
+  ];
+
+  var INTENSITY = 0.66;
+
+  function drawScene(angleNow) {
+    buf.set(bgTemplate);
+
+    var cosA = Math.cos(angleNow), sinA = Math.sin(angleNow);
+    var cosP = Math.cos(PITCH), sinP = Math.sin(PITCH);
+    var halfW = W * 0.5, halfH = H * 0.5;
+    var d = buf;
+    var wLimit = W + 4, hLimit = H + 4;
+
+    for (var i = 0; i < N; i++) {
+      var x = PX[i], y = PY[i], z = PZ[i];
+
+      var xz = x * cosA - z * sinA;
+      var zz = x * sinA + z * cosA;
+      var yp = y * cosP - zz * sinP;
+      var zp = y * sinP + zz * cosP + CAM_DIST;
+      if (zp <= 0.1) continue;
+
+      var f = focal / zp;
+      var sx = halfW + xz * f;
+      var sy = halfH - (yp - CAM_HEIGHT) * f;
+
+      if (sx < -6 || sx > wLimit || sy < -6 || sy > hLimit) continue;
+
+      var shade = clamp(1.0 - (zp - 9) * 0.04, 0.45, 1) * INTENSITY;
+      var cr = PR[i] * shade;
+      var cg = PG[i] * shade;
+      var cb = PB[i] * shade;
+
+      var size = 3.6 - zp * 0.13;
+      var kern = size > 2.35 ? K3 : (size > 1.25 ? K2 : K1);
+      var len = kern.length;
+      var ix = sx | 0;
+      var iy = sy | 0;
+
+      for (var q = 0; q < len; q++) {
+        var e = kern[q];
+        var gx = ix + e[0];
+        var gy = iy + e[1];
+        if (gx < 0 || gx >= W || gy < 0 || gy >= H) continue;
+        var wt = e[2];
+        var p = (gy * W + gx) << 2;
+        d[p] += cr * wt;
+        d[p + 1] += cg * wt;
+        d[p + 2] += cb * wt;
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function updateFlakes(dt) {
+    for (var i = 0; i < flakes.length; i++) {
+      var f = flakes[i];
+      f.y += f.v * dt;
+      f.life -= dt;
+      if (f.life <= 0 || f.y > H + 50) {
+        spawnFlake(f, false);
+      }
+    }
+  }
+
+  function drawFlakes() {
+    if (!flakeSprite) return;
+    ctx.globalCompositeOperation = 'lighter';
+    for (var i = 0; i < flakes.length; i++) {
+      var f = flakes[i];
+      var phase = f.maxLife > 0 ? f.life / f.maxLife : 0;
+      var alpha = phase > 0.3 ? 1 : Math.max(0, phase / 0.3);
+      if (alpha <= 0.01) continue;
+      var dia = f.r * 2.6;
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(flakeSprite, f.x - dia * 0.5, f.y - dia * 0.5, dia, dia);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function frame(now) {
+    if (!lastTime) lastTime = now;
+    var dt = (now - lastTime) / 1000;
+    lastTime = now;
+    if (dt > 0.1) dt = 0.1;
+
+    angle += dt * 0.27;
+    if (angle > TAU) angle -= TAU;
+
+    updateFlakes(dt);
+    drawScene(angle);
+    drawFlakes();
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- 启动 ---------- */
+  var resizeTimer = null;
+  function onResize() {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      resizeTimer = null;
+      resize();
+    }, 180);
+  }
+
+  buildFlakeSprite();
+  resize();
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+  document.addEventListener('visibilitychange', function () {
+    lastTime = 0;
+  });
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
